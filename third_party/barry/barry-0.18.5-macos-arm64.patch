@@ -1,0 +1,409 @@
+diff -ru -x *.o -x *.lo -x *.la -x .libs -x .deps -x Makefile -x Makefile.in -x *.a -x *.dylib barry-0.18.5/src/a_alxparser.h barry-0.18.5/src/a_alxparser.h
+--- barry-0.18.5/src/a_alxparser.h	2013-11-18 11:03:10
++++ barry-0.18.5/src/a_alxparser.h	2026-11-24 21:58:21
+@@ -31,7 +31,7 @@
+ #include "a_library.h"
+ #include "a_application.h"
+ #include "a_osloader.h"
+-#include <tr1/memory>
++#include <memory>
+ 
+ 
+ namespace Barry {
+@@ -75,8 +75,8 @@
+ 	SubNodeType subnode;
+ 	std::string buffdata;
+ 
+-	std::tr1::shared_ptr<CODSection> m_codsection;
+-	std::tr1::shared_ptr<CODSection> m_savecodsection;
++	std::shared_ptr<CODSection> m_codsection;
++	std::shared_ptr<CODSection> m_savecodsection;
+ 
+ public:
+ 	ALXParser(OSLoader& osloader, std::istream& input);
+diff -ru -x *.o -x *.lo -x *.la -x .libs -x .deps -x Makefile -x Makefile.in -x *.a -x *.dylib barry-0.18.5/src/a_osloader.h barry-0.18.5/src/a_osloader.h
+--- barry-0.18.5/src/a_osloader.h	2013-11-18 11:03:10
++++ barry-0.18.5/src/a_osloader.h	2026-11-24 21:58:21
+@@ -30,7 +30,7 @@
+ #include "dll.h"
+ #include "a_application.h"
+ #include "a_library.h"
+-#include <tr1/memory>
++#include <memory>
+ 
+ 
+ #define OS_LANG_ENGLISH			""
+@@ -54,7 +54,7 @@
+ class BXEXPORT OSLoader
+ {
+ public:
+-	typedef std::tr1::shared_ptr<CODSection>	CODSectionPtr;
++	typedef std::shared_ptr<CODSection>	CODSectionPtr;
+ 	typedef std::vector<CODSectionPtr>		CODSectionList;
+ 	typedef std::map<std::string, std::string>	PropertyMap;
+ 
+diff -ru -x *.o -x *.lo -x *.la -x .libs -x .deps -x Makefile -x Makefile.in -x *.a -x *.dylib barry-0.18.5/src/j_server.cc barry-0.18.5/src/j_server.cc
+--- barry-0.18.5/src/j_server.cc	2013-11-18 11:03:10
++++ barry-0.18.5/src/j_server.cc	2026-11-24 21:58:50
+@@ -143,7 +143,7 @@
+ 	}
+ 
+ 	// Bind
+-	rc = bind(sockfd, (struct sockaddr *) &sad, sizeof(sad));
++	rc = ::bind(sockfd, (struct sockaddr *) &sad, sizeof(sad));
+ 
+ 	if (rc < 0) {
+ 		int code = errno;
+diff -ru -x *.o -x *.lo -x *.la -x .libs -x .deps -x Makefile -x Makefile.in -x *.a -x *.dylib barry-0.18.5/src/router.h barry-0.18.5/src/router.h
+--- barry-0.18.5/src/router.h	2013-11-18 11:03:10
++++ barry-0.18.5/src/router.h	2026-11-24 21:58:21
+@@ -25,7 +25,7 @@
+ #include "dll.h"
+ #include <stdint.h>
+ #include <map>
+-#include <tr1/memory>
++#include <memory>
+ #include <stdexcept>
+ #include <pthread.h>
+ #include "dataqueue.h"
+@@ -63,7 +63,7 @@
+ 		virtual ~SocketDataHandler();
+ 	};
+ 
+-	typedef std::tr1::shared_ptr<SocketDataHandler> SocketDataHandlerPtr;
++	typedef std::shared_ptr<SocketDataHandler> SocketDataHandlerPtr;
+ 
+ 	// Simple wrapper template class for SocketDataHandler which provides a basic data recieved callback
+ 	template<typename T> class SimpleSocketDataHandler : public SocketDataHandler
+@@ -90,7 +90,7 @@
+ 			: m_handler(h)
+ 			{}
+ 	};
+-	typedef std::tr1::shared_ptr<QueueEntry>	QueueEntryPtr;
++	typedef std::shared_ptr<QueueEntry>	QueueEntryPtr;
+ 	typedef uint16_t				SocketId;
+ 	typedef std::map<SocketId, QueueEntryPtr>	SocketQueueMap;
+ 
+diff -ru -x *.o -x *.lo -x *.la -x .libs -x .deps -x Makefile -x Makefile.in -x *.a -x *.dylib barry-0.18.5/src/tarfile-ops-nt.cc barry-0.18.5/src/tarfile-ops-nt.cc
+--- barry-0.18.5/src/tarfile-ops-nt.cc	2013-11-18 11:03:10
++++ barry-0.18.5/src/tarfile-ops-nt.cc	2026-11-24 22:00:25
+@@ -29,6 +29,7 @@
+ #include <zlib.h>
+ 
+ #include <assert.h>
++#include <stdarg.h>
+ 
+ namespace reuse {
+ 
+@@ -41,8 +42,14 @@
+ 		unsigned int gzArraySize = 0;
+ 	}
+ 
+-	int open_compressed(const char *file, int flags, mode_t mode)
++	// variadic to match libtar's openfunc_t: on arm64 macOS, variadic args go on the stack
++	int open_compressed(const char *file, int flags, ...)
+ 	{
++		va_list ap;
++		va_start(ap, flags);
++		mode_t mode = (mode_t) va_arg(ap, int);
++		va_end(ap);
++
+ 		unsigned int index = 0;
+ 		for( ; index < gzArraySize; index++ ) {
+ 			if( gzHandles[index] == 0 )
+@@ -101,7 +108,7 @@
+ 
+ 
+ tartype_t gztar_ops_nonthread = {
+-	(openfunc_t) gztar_nonthread::open_compressed,
++	gztar_nonthread::open_compressed,
+ 	gztar_nonthread::close_compressed,
+ 	gztar_nonthread::read_compressed,
+ 	gztar_nonthread::write_compressed
+diff -ru -x *.o -x *.lo -x *.la -x .libs -x .deps -x Makefile -x Makefile.in -x *.a -x *.dylib barry-0.18.5/src/usbwrap.h barry-0.18.5/src/usbwrap.h
+--- barry-0.18.5/src/usbwrap.h	2013-11-18 11:03:10
++++ barry-0.18.5/src/usbwrap.h	2026-11-24 21:58:21
+@@ -27,7 +27,7 @@
+ #include "dll.h"
+ 
+ #include <memory>
+-#include <tr1/memory>
++#include <memory>
+ #include <vector>
+ #include <map>
+ #include "error.h"
+@@ -82,7 +82,7 @@
+ class BXEXPORT DeviceID
+ {
+ public:
+-	std::tr1::shared_ptr<DeviceIDImpl> m_impl;
++	std::shared_ptr<DeviceIDImpl> m_impl;
+ public:
+ 	// Takes ownership of impl
+ 	DeviceID(DeviceIDImpl* impl = NULL);
+diff -ru -x *.o -x *.lo -x *.la -x .libs -x .deps -x Makefile -x Makefile.in -x *.a -x *.dylib barry-0.18.5/tools/bfuse.cc barry-0.18.5/tools/bfuse.cc
+--- barry-0.18.5/tools/bfuse.cc	2013-11-18 11:03:10
++++ barry-0.18.5/tools/bfuse.cc	2026-11-24 21:58:21
+@@ -30,7 +30,7 @@
+ #include <string>
+ #include <stdexcept>
+ #include <memory>
+-#include <tr1/memory>
++#include <memory>
+ #include <errno.h>
+ #include <sys/types.h>
+ #include <fcntl.h>
+@@ -41,7 +41,6 @@
+ #include "barrygetopt.h"
+ 
+ using namespace std;
+-using namespace std::tr1;
+ using namespace Barry;
+ 
+ // Global filenames
+@@ -491,7 +490,7 @@
+ class DesktopCon : public Directory
+ {
+ public:
+-	typedef std::tr1::shared_ptr<Database>			DatabasePtr;
++	typedef std::shared_ptr<Database>			DatabasePtr;
+ 	typedef std::list<DatabasePtr>				DBList;
+ public:
+ 	Barry::Controller m_con;
+@@ -548,7 +547,7 @@
+ {
+ public:
+ 	typedef std::auto_ptr<Barry::Probe>			ProbePtr;
+-	typedef std::tr1::shared_ptr<DesktopCon>		DesktopConPtr;
++	typedef std::shared_ptr<DesktopCon>		DesktopConPtr;
+ 	typedef std::string					PinT;
+ 	typedef std::map<PinT, DesktopConPtr>			PinMap;
+ 
+diff -ru -x *.o -x *.lo -x *.la -x .libs -x .deps -x Makefile -x Makefile.in -x *.a -x *.dylib barry-0.18.5/tools/bio.cc barry-0.18.5/tools/bio.cc
+--- barry-0.18.5/tools/bio.cc	2013-11-18 11:03:10
++++ barry-0.18.5/tools/bio.cc	2026-11-24 22:06:20
+@@ -34,7 +34,7 @@
+ #include <vector>
+ #include <algorithm>
+ #include <stdexcept>
+-#include <tr1/memory>
++#include <memory>
+ #include <strings.h>
+ #include <unistd.h>
+ 
+@@ -42,7 +42,6 @@
+ #include "i18n.h"
+ 
+ using namespace std;
+-using namespace std::tr1;
+ using namespace Barry;
+ 
+ // keeping a record of all the -i device / -o device pin numbers, so
+@@ -268,7 +267,7 @@
+ class InputBase : public virtual ModeBase
+ {
+ public:
+-	virtual Builder& GetBuilder(Barry::Probe *probe, IConverter &ic) = 0;
++	virtual Builder& GetBuilder(Barry::Probe *probe, IConverter *ic) = 0;
+ };
+ 
+ class DeviceInputBase : public DeviceBase, public InputBase
+@@ -302,7 +301,7 @@
+ 		m_add_all = true;
+ 	}
+ 
+-	Builder& GetBuilder(Barry::Probe *probe, IConverter &ic)
++	Builder& GetBuilder(Barry::Probe *probe, IConverter *ic)
+ 	{
+ 		int i = probe->FindActive(m_pin);
+ 		if( i == -1 ) {
+@@ -318,7 +317,7 @@
+ 		m_device_pins.push_back(probe->Get(i).m_pin);
+ 
+ 		m_con.reset( new Controller(probe->Get(i)) );
+-		m_desktop.reset( new Mode::Desktop(*m_con, ic) );
++		m_desktop.reset( ic ? new Mode::Desktop(*m_con, *ic) : new Mode::Desktop(*m_con) );
+ 		m_desktop->Open(m_password.c_str());
+ 		m_builder.reset( new DeviceBuilder(*m_desktop) );
+ 
+@@ -363,7 +362,7 @@
+ 		m_dbskips.push_back(dbname);
+ 	}
+ 
+-	Builder& GetBuilder(Barry::Probe *probe, IConverter &ic)
++	Builder& GetBuilder(Barry::Probe *probe, IConverter *ic)
+ 	{
+ 		m_restore.reset( new Restore(m_tarpath, true) );
+ 		for( size_t i = 0; i < m_dbnames.size(); i++ ) {
+@@ -397,7 +396,7 @@
+ 		m_filename = name;
+ 	}
+ 
+-	Builder& GetBuilder(Barry::Probe *probe, IConverter &ic)
++	Builder& GetBuilder(Barry::Probe *probe, IConverter *ic)
+ 	{
+ 		if( m_filename == "-" ) {
+ 			// use stdin
+@@ -431,7 +430,7 @@
+ 		m_filename = name;
+ 	}
+ 
+-	Builder& GetBuilder(Barry::Probe *probe, IConverter &ic)
++	Builder& GetBuilder(Barry::Probe *probe, IConverter *ic)
+ 	{
+ 		if( m_filename == "-" ) {
+ 			// use stdin
+@@ -469,7 +468,7 @@
+ 		m_filename = name;
+ 	}
+ 
+-	Builder& GetBuilder(Barry::Probe *probe, IConverter &ic)
++	Builder& GetBuilder(Barry::Probe *probe, IConverter *ic)
+ 	{
+ 		if( m_filename == "-" ) {
+ 			// use stdin
+@@ -489,7 +488,7 @@
+ class OutputBase : public virtual ModeBase
+ {
+ public:
+-	virtual Parser& GetParser(Barry::Probe *probe, IConverter &ic) = 0;
++	virtual Parser& GetParser(Barry::Probe *probe, IConverter *ic) = 0;
+ };
+ 
+ class DeviceOutputBase : public DeviceBase, public OutputBase
+@@ -517,7 +516,7 @@
+ 		m_mode = mode;
+ 	}
+ 
+-	Parser& GetParser(Barry::Probe *probe, IConverter &ic)
++	Parser& GetParser(Barry::Probe *probe, IConverter *ic)
+ 	{
+ 		if( m_mode == DeviceParser::DROP_RECORD ) {
+ 			cerr << _("Warning: the -w switch was not specified: no data will be written to the device.") << endl;
+@@ -537,7 +536,7 @@
+ 		m_device_pins.push_back(probe->Get(i).m_pin);
+ 
+ 		m_con.reset( new Controller(probe->Get(i)) );
+-		m_desktop.reset( new Mode::Desktop(*m_con, ic) );
++		m_desktop.reset( ic ? new Mode::Desktop(*m_con, *ic) : new Mode::Desktop(*m_con) );
+ 		m_desktop->Open(m_password.c_str());
+ 		m_parser.reset( new DeviceParser(*m_desktop, m_mode) );
+ 
+@@ -561,7 +560,7 @@
+ 			throw runtime_error(_("Cannot use stdout as tar backup file, sorry."));
+ 	}
+ 
+-	Parser& GetParser(Barry::Probe *probe, IConverter &ic)
++	Parser& GetParser(Barry::Probe *probe, IConverter *ic)
+ 	{
+ 		m_backup.reset( new Backup(m_tarpath) );
+ 		return *m_backup;
+@@ -583,7 +582,7 @@
+ 		m_filename = name;
+ 	}
+ 
+-	Parser& GetParser(Barry::Probe *probe, IConverter &ic)
++	Parser& GetParser(Barry::Probe *probe, IConverter *ic)
+ 	{
+ 		if( !m_filename.size() )
+ 			throw runtime_error(_("Boost output requires a specific output file (-f switch)"));
+@@ -632,7 +631,7 @@
+ 		m_dnattr = attr;
+ 	}
+ 
+-	Parser& GetParser(Barry::Probe *probe, IConverter &ic)
++	Parser& GetParser(Barry::Probe *probe, IConverter *ic)
+ 	{
+ 		if( m_filename == "-" ) {
+ 			// use stdin
+@@ -691,7 +690,7 @@
+ 		m_filename = name;
+ 	}
+ 
+-	Parser& GetParser(Barry::Probe *probe, IConverter &ic)
++	Parser& GetParser(Barry::Probe *probe, IConverter *ic)
+ 	{
+ 		if( m_filename == "-" ) {
+ 			m_parser.reset( new AllRecordParser(cout,
+@@ -734,7 +733,7 @@
+ 		m_dbnames_only = true;
+ 	}
+ 
+-	Parser& GetParser(Barry::Probe *probe, IConverter &ic)
++	Parser& GetParser(Barry::Probe *probe, IConverter *ic)
+ 	{
+ 		if( m_hex_only ) {
+ 			m_parser.reset( new HexDumpParser(cout) );
+@@ -770,7 +769,7 @@
+ 		m_include_ids = true;
+ 	}
+ 
+-	Parser& GetParser(Barry::Probe *probe, IConverter &ic)
++	Parser& GetParser(Barry::Probe *probe, IConverter *ic)
+ 	{
+ 		m_parser.reset( new ChecksumParser(m_include_ids) );
+ 		return *m_parser;
+@@ -802,7 +801,7 @@
+ 		m_list_only = true;
+ 	}
+ 
+-	Parser& GetParser(Barry::Probe *probe, IConverter &ic)
++	Parser& GetParser(Barry::Probe *probe, IConverter *ic)
+ 	{
+ 		m_parser.reset( new RecordParser<ContentStore, ContentStoreOutput>(*this) );
+ 		return *m_parser;
+@@ -1129,12 +1128,12 @@
+ 	}
+ 
+ 	// Setup the input first (builder)
+-	Builder &builder = Input->GetBuilder(probe.get(), *ic);
++	Builder &builder = Input->GetBuilder(probe.get(), ic.get());
+ 
+ 	// Setup a TeeParser with all Outputs
+ 	TeeParser tee;
+ 	for( OutputsType::iterator i = Outputs.begin(); i != Outputs.end(); ++i ) {
+-		Parser &parser = (*i)->GetParser(probe.get(), *ic);
++		Parser &parser = (*i)->GetParser(probe.get(), ic.get());
+ 		tee.Add(parser);
+ 	}
+ 
+diff -ru -x *.o -x *.lo -x *.la -x .libs -x .deps -x Makefile -x Makefile.in -x *.a -x *.dylib barry-0.18.5/tools/btarcmp.cc barry-0.18.5/tools/btarcmp.cc
+--- barry-0.18.5/tools/btarcmp.cc	2013-11-18 11:03:10
++++ barry-0.18.5/tools/btarcmp.cc	2026-11-24 21:58:21
+@@ -24,7 +24,7 @@
+ 
+ #include <iostream>
+ #include <iomanip>
+-#include <tr1/memory>
++#include <memory>
+ #include <string>
+ #include <vector>
+ #include <map>
+@@ -36,7 +36,6 @@
+ #include "i18n.h"
+ 
+ using namespace std;
+-using namespace std::tr1;
+ using namespace Barry;
+ 
+ /*
+diff -ru -x *.o -x *.lo -x *.la -x .libs -x .deps -x Makefile -x Makefile.in -x *.a -x *.dylib barry-0.18.5/tools/btool.cc barry-0.18.5/tools/btool.cc
+--- barry-0.18.5/tools/btool.cc	2013-11-18 11:03:10
++++ barry-0.18.5/tools/btool.cc	2026-11-24 21:58:21
+@@ -51,7 +51,7 @@
+ #include <string>
+ #include <algorithm>
+ #include <stdlib.h>
+-#include <tr1/memory>
++#include <memory>
+ #include "i18n.h"
+ #include "util.h"
+ #include "boostwrap.h"
+@@ -59,7 +59,6 @@
+ #include "barrygetopt.h"
+ 
+ using namespace std;
+-using namespace std::tr1;
+ using namespace Barry;
+ 
+ std::map<std::string, std::string> SortKeys;

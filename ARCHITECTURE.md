@@ -20,6 +20,13 @@ in `~/barry`. The UI never touches USB.
 | `worker.rs` | the one worker thread, the queue, the sink that wakes the UI | everything else |
 | `ui.rs` | pages, painting, the phone drawing, confirmations | USB |
 
+## First run
+
+`tools_dir()` finds the Barry tools inside `Barry.app/Contents/Resources/barry`, else in `~/barry`. `Driver::preflight` runs on
+every Refresh and turns anything missing (the tools, a usable Python 3 for `bbtheme`) into a plain sentence shown above the
+page. Data goes to `~/Documents/Barry`, or `~/barry` if that already holds backups. `scripts/bundle-barry.sh` copies the tools
+and their libraries into the app and rewrites their load paths.
+
 ## Rules the layers enforce
 
 - **One USB job at a time.** There is one worker thread; the UI disables actions while a job runs and checks for

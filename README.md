@@ -19,7 +19,7 @@ and shows their output word for word.
 |---|---|---|---|
 | Device | ⌘1 | PIN, model, OS version, platform, Java VM, hardware ID | `bidentify`, `btool -d "Handheld Agent"`, `bjavaloader deviceinfo` |
 | Apps | ⌘2 | Lists modules on the phone; installs `.jad`, `.alx`, `.cod` files or folders; saves a module to a folder | `bjavaloader dir`, `bbtheme install`, `bjavaloader save` |
-| Themes | ⌘3 | Reads the active theme; backs it up; restores a backup (untested on a phone) | `bbtheme current`, `backup`, `restore` |
+| Themes | ⌘3 | Reads the active theme; backs it up; lists theme backups on the Mac and says whether each fits this phone's screen (from the wallpaper size inside the theme and the phone's built-in theme); restores a backup (untested on a phone) | `bbtheme current`, `backup`, `restore` |
 | Screenshot | ⌘4 | Captures the phone's screen, shows it, saves it as PNG to a folder you choose | `bjavaloader screenshot` |
 | Backup | ⌘5 | Full backup to `~/barry/backups`, verified before it is kept; lists existing backups | `bio -i device -A -o tar`, `gzip -t` |
 | Reset USB | | Resets the USB side when the link gets stuck | `sbin/breset` |
@@ -30,23 +30,38 @@ phone does not answer they read "unknown" instead of a guess.
 Left out on purpose: wipe, reset to factory, module erase, database restores, full restore, switching themes, and any
 password entry.
 
-## Requirements
+## Install
 
-- macOS 12 or later on Apple silicon (only target built and run).
-- Barry 0.18.5 built natively in `~/barry`, so that `~/barry/bin/bidentify`, `bjavaloader`, `btool`, `bio`,
-  `~/barry/sbin/breset` and `~/barry/bbtheme/bbtheme.py` exist. Barry is not part of this repository.
-- Python 3 at `/opt/homebrew/bin/python3` (for `bbtheme`).
-- Rust (stable, edition 2024) to build.
+A release build is self-contained: the USB tools and every library they need are inside the app, so there is no driver
+and nothing else to install.
 
-## Build and run
+1. Download the zip from the [Releases page](https://github.com/Blaze414/barry-desktop/releases), unzip it, drag **Barry** to
+   Applications.
+2. The first time, right-click the app and choose **Open** (it is not signed with an Apple developer certificate, so a plain
+   double-click is blocked once). If macOS still refuses, run `xattr -dr com.apple.quarantine /Applications/Barry.app`.
+3. Plug the phone in, unlock it, open Barry.
+
+Apple silicon only. The Barry tools in a build declare the macOS version they were compiled on (macOS 27.2 for the
+current build) and the app's `Info.plist` says the same, so an older Mac is told it cannot open the app. Installing apps and
+backing up themes also needs Python 3, which any Mac with the Command Line Tools has; if yours does not, the app says so and
+shows the command to run (`xcode-select --install`). Everything else works without it.
+
+Backups and theme backups go to `~/Documents/Barry` (or `~/barry`, if that folder already holds backups).
+
+## Build from source
 
 ```sh
-./bundle.sh          # cargo build --release, then wraps Barry.app and signs it ad hoc
+git clone https://github.com/Blaze414/barry-desktop && cd barry-desktop
+BARRY_DIR=/path/to/barry/build ./bundle.sh   # cargo build --release, then wraps and signs Barry.app
 open Barry.app
-cargo test           # no phone needed
+cargo test                                   # no phone needed
 ```
 
-`python3 make_icon.py` redraws `icon.icns` and `docs/icon.png` (needs Pillow and `iconutil`).
+`bundle.sh` copies the Barry tools from `BARRY_DIR` (default `~/barry`: a native Barry 0.18.5 build, see
+[third_party/barry](third_party/barry/README.md)) into the app together with the libraries they link against and rewrites
+their paths, so the result runs on a Mac without Homebrew. Without a Barry build it still produces an app, which then looks
+for the tools in `~/barry` at run time. Needs Rust (stable, edition 2024). `python3 make_icon.py` redraws the icon
+(Pillow and `iconutil`).
 
 ## Staying connected
 

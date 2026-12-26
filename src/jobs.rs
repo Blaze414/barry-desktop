@@ -13,6 +13,7 @@ pub fn run_job(d: &dyn Driver, sink: &dyn Sink, dirs: &Dirs, job: Job) {
         Job::Refresh => {
             let dev = d.identify();
             if cancelled() { return; }
+            sink.send(Ev::Setup(d.preflight()));
             let found = dev.is_some();
             sink.send(Ev::Identify(dev));
             if found {
@@ -31,9 +32,10 @@ pub fn run_job(d: &dyn Driver, sink: &dyn Sink, dirs: &Dirs, job: Job) {
                     d.reset_usb();
                     d.settle(4);
                 }
+                if cancelled() { return; } // a half-finished read must not blank what the screen already shows
                 sink.send(Ev::Model(hh));
-                if let Some(i) = info { sink.send(Ev::Info(i)); }
-                if let Some(m) = mods { sink.send(Ev::Modules(m)); }
+                sink.send(Ev::Info(info.unwrap_or_default()));
+                sink.send(Ev::Modules(mods.unwrap_or_default()));
             } else {
                 sink.send(Ev::Model(None));
                 sink.send(Ev::Info(String::new()));
@@ -109,6 +111,7 @@ mod tests {
         fn screenshot(&self, dest: &Path) -> bool { std::fs::write(dest, b"BM").is_ok() }
         fn backup_to(&self, dest: &Path) -> bool { self.backup_ok && std::fs::write(dest, b"x").is_ok() }
         fn verify_archive(&self, _: &Path) -> bool { self.verify_ok }
+        fn preflight(&self) -> Vec<String> { vec![] }
         fn reset_usb(&self) -> bool { self.call("reset_usb"); true }
     }
 
@@ -119,6 +122,7 @@ mod tests {
             let s = match e {
                 Ev::Log(k, t) => format!("log:{k:?}:{t}"),
                 Ev::Identify(d) => format!("identify:{}", d.is_some()),
+                Ev::Setup(p) => format!("setup:{}", p.len()),
                 Ev::Probe(d) => format!("probe:{}", d.is_some()),
                 Ev::Model(m) => format!("model:{}", m.map(|m| m.model).unwrap_or_default()),
                 Ev::Info(i) => format!("info:{}", !i.is_empty()),
@@ -146,7 +150,7 @@ mod tests {
         let (f, s) = (Fake { present: true, ..Default::default() }, Rec::default());
         run_job(&f, &s, &dirs("order"), Job::Refresh);
         assert_eq!(*f.calls.borrow(), ["identify", "handheld", "device_info", "modules"]);
-        assert_eq!(s.seen(), ["identify:true", "model:9780", "info:true", "modules:1"]);
+        assert_eq!(s.seen(), ["setup:0", "identify:true", "model:9780", "info:true", "modules:1"]);
     }
 
     #[test]
@@ -177,7 +181,7 @@ mod tests {
         let (f, s) = (Fake::default(), Rec::default());
         run_job(&f, &s, &dirs("none"), Job::Refresh);
         assert_eq!(*f.calls.borrow(), ["identify"]);
-        assert_eq!(s.seen(), ["identify:false", "model:", "info:false", "modules:0"]);
+        assert_eq!(s.seen(), ["setup:0", "identify:false", "model:", "info:false", "modules:0"]);
     }
 
     #[test]

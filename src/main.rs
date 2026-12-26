@@ -3,6 +3,7 @@ mod events;
 mod jobs;
 mod parse;
 mod runner;
+mod theme;
 mod ui;
 mod worker;
 

@@ -1,4 +1,5 @@
 use crate::parse::{Device, Handheld};
+use crate::theme::{self, Fit, Size};
 use crate::worker::{self, Ev, Job, Kind};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Layout, Margin, Painter,
@@ -74,6 +75,13 @@ pub struct App {
     checked: bool,
     last_poll: std::time::Instant,
     recheck: bool,
+    /// Background checks queued or running. They do not make the window look busy; jobs finish in order, so the
+    /// first `Done` after one is queued belongs to it.
+    probes: u32,
+    setup: Vec<String>,
+    /// Theme backups in the themes folder, and the screen size each was drawn for (read once per path).
+    mac_themes: Vec<(String, PathBuf)>,
+    sizes: std::collections::HashMap<PathBuf, Option<Size>>,
     info: String,
     modules: Vec<(String, String)>,
     theme: Option<String>,
@@ -101,7 +109,7 @@ impl App {
         let (etx, erx) = channel();
         worker::spawn(jrx, etx, cc.egui_ctx.clone());
         let mut a = App {
-            tx: jtx, rx: erx, page: Page::Device, busy: None, device: None, hh: None, checked: false, last_poll: std::time::Instant::now(), recheck: false,
+            tx: jtx, rx: erx, page: Page::Device, busy: None, device: None, hh: None, checked: false, last_poll: std::time::Instant::now(), recheck: false, probes: 0, setup: vec![], mac_themes: vec![], sizes: Default::default(),
             info: String::new(), modules: vec![], theme: None, log: vec![], picks: vec![],
             module_sel: None, theme_sel: None, shot: None, backups: vec![], confirm: None, log_open: true,
             save_dir: load_save_dir(), shot_name: "blackberry-screenshot".into(),
@@ -113,6 +121,7 @@ impl App {
 
     fn start(&mut self, job: Job) {
         if self.busy.is_some() { return; }
+        if matches!(job, Job::Probe) { self.probes += 1; let _ = self.tx.send(job); return; }
         if matches!(job, Job::Refresh) { self.theme = None; }
         self.busy = Some(job.label());
         let _ = self.tx.send(job);
@@ -126,6 +135,26 @@ impl App {
             .collect();
         v.sort_by(|a, b| b.0.cmp(&a.0));
         self.backups = v;
+        let mut t: Vec<(String, PathBuf)> = std::fs::read_dir(worker::themes_dir()).into_iter().flatten().flatten()
+            .filter(|e| e.path().is_dir() && e.file_name() != "snapshots")
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect();
+        t.sort();
+        for (_, p) in &t { self.sizes.entry(p.clone()).or_insert_with(|| theme::size_of_package(p)); }
+        self.mac_themes = t;
+    }
+
+    /// Screen size of the connected phone, read from its built-in theme module.
+    fn phone_screen(&self) -> Option<Size> { theme::screen_from_modules(&self.modules) }
+
+    /// How a package on this Mac relates to the phone, as words and a colour.
+    fn fit_badge(&mut self, path: &PathBuf) -> (String, egui::Color32) {
+        let size = *self.sizes.entry(path.clone()).or_insert_with(|| theme::size_of_package(path));
+        match theme::fit(self.phone_screen(), size) {
+            Fit::Fits => ("Fits this phone".into(), c().ok),
+            Fit::Other((w, h)) => (format!("Made for {w}×{h}"), c().red),
+            Fit::Unknown if size.is_some() => ("Connect the phone to check".into(), c().muted),
+            Fit::Unknown => ("Size not stated".into(), c().muted),
+        }
     }
 
     fn drain(&mut self, ctx: &egui::Context) {
@@ -151,11 +180,19 @@ impl App {
                     }
                     Err(e) => self.log.push((Kind::Err, format!("could not read the screenshot: {e}"))),
                 },
+                Ev::Setup(p) => self.setup = p,
                 Ev::Probe(d) => {
                     // someone plugged the phone in or out (or swapped it): do a full Refresh once idle
                     if d.as_ref().map(|d| &d.pin) != self.device.as_ref().map(|d| &d.pin) { self.recheck = true; }
                 }
+                Ev::Done if self.probes > 0 => {
+                    self.probes -= 1;
+                    self.last_poll = std::time::Instant::now();
+                    if self.busy.is_none() && std::mem::take(&mut self.recheck) { self.start(Job::Refresh); }
+                }
                 Ev::Done => {
+                    self.checked = true; // a cancelled first check must not leave the page on "Checking"
+                    if self.busy == Some(Job::ThemeBackup(None).label()) { self.sizes.clear(); } // a re-backup replaces the files
                     self.busy = None;
                     self.last_poll = std::time::Instant::now();
                     self.scan_backups();
@@ -179,7 +216,7 @@ impl eframe::App for App {
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) { self.start(Job::Refresh); }
         // Notice a phone being plugged in or pulled out without being asked: a quiet identify every 20 s while idle.
         const POLL: std::time::Duration = std::time::Duration::from_secs(20);
-        if self.checked && self.busy.is_none() && self.confirm.is_none() {
+        if self.checked && self.busy.is_none() && self.probes == 0 && self.confirm.is_none() {
             if self.last_poll.elapsed() >= POLL { self.last_poll = std::time::Instant::now(); self.start(Job::Probe); }
             ctx.request_repaint_after(POLL);
         }
@@ -217,6 +254,10 @@ impl eframe::App for App {
                         ui.vertical(|ui| {
                             ui.set_width(col.min(ui.available_width()));
                             ui.add_space(20.0);
+                            for m in &self.setup {
+                                ui.label(RichText::new(m).size(12.0).color(c().red));
+                                ui.add_space(8.0);
+                            }
                             match self.page {
                                 Page::Device => self.page_device(ui),
                                 Page::Apps => self.page_apps(ui),
@@ -348,7 +389,8 @@ impl App {
                     if ui.add(button("Cancel")).clicked() { cancel = true; }
                 });
             });
-        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) { go = true; }
+        // Enter confirms only when no button has keyboard focus: with focus on Cancel it would run the job anyway
+        if ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Enter)) { go = true; }
         if go { self.confirm = None; self.start(job); }
         else if cancel || m.should_close() { self.confirm = None; }
     }
@@ -375,6 +417,7 @@ impl App {
                         ("Model", self.hh.as_ref().map(|h| format!("BlackBerry {}", h.model))),
                         ("OS", self.hh.as_ref().map(|h| h.os.clone())),
                         ("Platform", self.hh.as_ref().map(|h| h.platform.clone()).filter(|v| !v.is_empty())),
+                        ("Screen", self.phone_screen().map(|(w, h)| format!("{w}×{h}"))),
                     ] {
                         sep(ui);
                         row(ui, 36.0, |ui| { label(ui, name); value_r(ui, |ui| {
@@ -449,10 +492,15 @@ impl App {
                 row(ui, 36.0, |ui| { ui.label(RichText::new("A .jad, .alx, a folder, or the .cod files of an app").size(13.0).color(c().muted)); });
             }
             let mut first = true;
-            for p in &self.picks {
+            for p in self.picks.clone() {
+                let p = &p;
                 if !first { sep(ui); }
                 first = false;
-                row(ui, 32.0, |ui| { ui.label(RichText::new(p.display().to_string()).monospace().size(11.0).color(c().text2)); });
+                let badge = if is_theme_pick(p) { Some(self.fit_badge(p)) } else { None };
+                row(ui, 32.0, |ui| {
+                    ui.label(RichText::new(p.display().to_string()).monospace().size(11.0).color(c().text2));
+                    if let Some((t, col)) = badge { value_r(ui, |ui| { ui.label(RichText::new(t).size(12.0).color(col)); }); }
+                });
             }
         });
         ui.add_space(8.0);
@@ -498,7 +546,30 @@ impl App {
                 });
             });
         });
-        caption(ui, "Saved to ~/barry/themes. Built-in net_rim themes are refused");
+        caption(ui, &format!("Saved to {}. Built-in net_rim themes are refused", tilde(&worker::themes_dir())));
+
+        section(ui, "On this Mac", true);
+        let themes = self.mac_themes.clone();
+        group(ui, |ui| {
+            if themes.is_empty() {
+                row(ui, 36.0, |ui| { ui.label(RichText::new("No theme backups yet").size(13.0).color(c().muted)); });
+            }
+            for (i, (name, path)) in themes.iter().enumerate() {
+                if i > 0 { sep(ui); }
+                let (text, col) = self.fit_badge(path);
+                row(ui, 36.0, |ui| {
+                    ui.label(RichText::new(name).monospace().size(12.0).color(c().text));
+                    value_r(ui, |ui| {
+                        if ui.add_enabled(idle, button("Restore…")).clicked() {
+                            self.confirm = Some((format!("Restore {name} to the phone? {text}. This path is untested on the phone."),
+                                Job::ThemeRestore(path.clone())));
+                        }
+                        ui.label(RichText::new(text).size(12.0).color(col));
+                    });
+                });
+            }
+        });
+        caption(ui, "Fit compares the screen size a theme was drawn for with this phone's screen");
 
         section(ui, "Restore", true);
         group(ui, |ui| {
@@ -507,7 +578,7 @@ impl App {
                 ui.label(RichText::new("untested on the phone").size(12.0).color(c().red));
                 value_r(ui, |ui| {
                     if ui.add_enabled(idle, button("Choose…")).clicked() {
-                        if let Some(d) = rfd::FileDialog::new().set_directory(worker::barry_dir().join("themes")).pick_folder() {
+                        if let Some(d) = rfd::FileDialog::new().set_directory(worker::themes_dir()).pick_folder() {
                             self.confirm = Some((format!("Restore {} to the phone? This path is untested on the phone.", d.display()),
                                 Job::ThemeRestore(d)));
                         }
@@ -583,7 +654,7 @@ impl App {
                 value_r(ui, |ui| { if ui.add_enabled(idle, primary_button("Back up")).clicked() { self.start(Job::FullBackup(self.device.as_ref().map(|d| d.pin.clone()).unwrap_or_else(|| "device".into()))); } });
             });
         });
-        caption(ui, "One .tar.gz in ~/barry/backups, checked with gzip -t. Barry's format, not a Desktop Manager .ipd. It can take several minutes");
+        caption(ui, &format!("One .tar.gz in {}, checked with gzip -t. Barry's format, not a Desktop Manager .ipd. It can take several minutes", tilde(&worker::backups_dir())));
         section(ui, &format!("Existing backups, {}", self.backups.len()), true);
         group(ui, |ui| {
             if self.backups.is_empty() {
@@ -609,6 +680,18 @@ fn section(ui: &mut egui::Ui, t: &str, gap: bool) {
     ui.horizontal(|ui| { ui.add_space(12.0); ui.label(RichText::new(t).size(12.0).color(c().text2)); });
     ui.add_space(4.0);
 }
+/// A folder or .cod/.jad/.alx pick that looks like a theme (BlackBerry themes are modules named *theme*).
+fn is_theme_pick(p: &std::path::Path) -> bool {
+    let has_cod = |d: &std::path::Path| std::fs::read_dir(d).into_iter().flatten().flatten()
+        .any(|e| e.file_name().to_string_lossy().to_lowercase().contains("theme") && e.path().extension().is_some_and(|x| x == "cod"));
+    if p.is_dir() { has_cod(p) } else { p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("theme")) && p.extension().is_some_and(|x| x == "cod") }
+}
+
+fn tilde(p: &std::path::Path) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    p.display().to_string().replacen(&home, "~", 1)
+}
+
 fn caption(ui: &mut egui::Ui, t: &str) {
     ui.add_space(8.0);
     ui.horizontal(|ui| { ui.add_space(12.0); ui.add(egui::Label::new(RichText::new(t).size(11.0).color(c().muted)).wrap()); });
@@ -708,27 +791,33 @@ fn draw_phone(p: &Painter, r: Rect, dev: Option<&Device>) {
     let trim = Color32::from_rgb(0x9a, 0x9a, 0xa2);
     let body = Color32::from_rgb(0x0b, 0x0b, 0x0c);
     let part = Color32::from_rgb(0x15, 0x15, 0x18);
-    let key = Color32::from_rgb(0x16, 0x16, 0x19);
     let ridge = Color32::from_rgb(0x58, 0x58, 0x60);
     let white = Color32::from_rgb(0xf0, 0xf0, 0xf2);
     let dim = Color32::from_rgb(0xb4, 0xb4, 0xba);
     let on = dev.is_some();
-    p.rect_filled(r, 13.0 * sc, trim);
-    p.rect_filled(Rect::from_min_max(r.min + vec2(1.4, 1.4) * sc, r.max - vec2(1.4, 3.6) * sc), 11.8 * sc, body); // heavier silver chin
-    // slightly curved sides: a darker flat strip along each edge; volume and convenience keys stand out on the right
-    p.rect_filled(rect(1.4, 16.0, 4.6, 164.0), 1.5 * sc, Color32::from_rgb(0x12, 0x12, 0x15));
-    p.rect_filled(rect(95.4, 16.0, 98.6, 164.0), 1.5 * sc, Color32::from_rgb(0x12, 0x12, 0x15));
-    for (y0, y1) in [(44.0, 52.0), (55.0, 63.0), (70.0, 76.0)] { p.rect_filled(rect(98.8, y0, 101.0, y1), 0.8 * sc, trim); }
+    let _ = (body, trim, part);
+    // side keys first, so the body overlaps their roots: volume rocker and convenience key right, convenience key left
+    for (y0, y1) in [(44.0, 52.0), (55.0, 63.0), (70.0, 76.0)] { p.rect_filled(rect(98.4, y0, 101.2, y1), 0.9 * sc, Color32::from_rgb(0xb4, 0xb5, 0xbd)); }
+    p.rect_filled(rect(-1.2, 52.0, 1.6, 60.0), 0.9 * sc, Color32::from_rgb(0xb4, 0xb5, 0xbd));
+    vgrad(p, r, 13.0 * sc, CHROME); // polished chrome edge, a heavier bright chin
+    vgrad(p, Rect::from_min_max(r.min + vec2(2.0, 1.7) * sc, r.max - vec2(2.0, 4.4) * sc), 11.2 * sc,
+          &[(0.0, Color32::from_rgb(0x23, 0x23, 0x27)), (0.03, Color32::from_rgb(0x16, 0x16, 0x19)), (0.45, Color32::from_rgb(0x0c, 0x0c, 0x0e)), (1.0, Color32::from_rgb(0x09, 0x09, 0x0a))]); // black face with a soft top-edge light
+    // slightly curved sides catch light
+    p.rect_filled(rect(1.5, 14.0, 5.2, 166.0), 1.8 * sc, Color32::from_rgb(0x1a, 0x1a, 0x1e));
+    p.rect_filled(rect(94.8, 14.0, 98.5, 166.0), 1.8 * sc, Color32::from_rgb(0x1a, 0x1a, 0x1e));
     // forehead: earpiece grille, LED, seam
-    p.rect_filled(rect(35.0, 7.2, 65.0, 12.0), 2.2 * sc, Color32::from_rgb(0x8a, 0x8a, 0x92)); // silver earpiece grille
-    p.rect_filled(rect(36.0, 8.2, 64.0, 11.0), 1.4 * sc, Color32::from_rgb(0x3a, 0x3a, 0x40));
-    if sc >= 2.0 { for i in 0..15 { for j in 0..2 { p.circle_filled(at(38.0 + i as f32 * 1.7, 9.0 + j as f32 * 1.2), 0.3 * sc, Color32::from_rgb(0x8a, 0x8a, 0x92)); } } }
-    p.rect_filled(rect(76.6, 5.0, 78.0, 9.4), 0.7 * sc, if on { DARK_PAL.ok } else { Color32::from_rgb(0x38, 0x38, 0x3c) });
+    vgrad(p, rect(33.0, 6.2, 67.0, 12.8), 3.0 * sc, &[(0.0, Color32::from_rgb(0xb9, 0xba, 0xc1)), (0.5, Color32::from_rgb(0x7d, 0x7e, 0x86)), (1.0, Color32::from_rgb(0x55, 0x56, 0x5d))]); // chrome rim
+    p.rect_filled(rect(34.1, 7.3, 65.9, 11.7), 2.2 * sc, Color32::from_rgb(0x05, 0x05, 0x06));
+    if sc >= 1.2 { for j in 0..3 { for i in 0..18 { p.circle_filled(at(36.4 + i as f32 * 1.7, 8.4 + j as f32 * 1.2), 0.34 * sc, Color32::from_rgb(0x84, 0x85, 0x8d)); } } }
+    p.circle_filled(at(26.5, 9.4), 1.15 * sc, Color32::from_rgb(0x6a, 0x6b, 0x73)); p.circle_filled(at(26.5, 9.4), 0.85 * sc, Color32::from_rgb(0x08, 0x08, 0x0a)); // light and proximity sensors
+    p.circle_filled(at(21.5, 9.4), 0.6 * sc, Color32::from_rgb(0x4b, 0x4c, 0x53)); p.circle_filled(at(21.5, 9.4), 0.38 * sc, Color32::from_rgb(0x07, 0x07, 0x08));
+    p.rect_filled(rect(74.6, 7.2, 78.6, 11.6), 1.1 * sc, Color32::from_rgb(0x0a, 0x0a, 0x0b)); // LED well
+    p.rect_filled(rect(75.4, 7.8, 77.8, 11.0), 0.8 * sc, if on { DARK_PAL.ok } else { Color32::from_rgb(0x38, 0x38, 0x3c) });
     p.line_segment([at(3.0, 23.0), at(97.0, 23.0)], Stroke::new(1.0_f32, Color32::from_rgb(0x22, 0x22, 0x26)));
     // screen, 84 x 63 = 4:3, in a thick glossy bezel. Off with no phone; lit home screen when the Mac sees one.
     let screen = rect(8.0, 30.0, 92.0, 93.0);
-    p.rect_filled(screen.expand(2.2 * sc), 3.0 * sc, Color32::from_rgb(0x04, 0x04, 0x05));
-    p.rect_stroke(screen.expand(2.2 * sc), 3.0 * sc, Stroke::new(1.0_f32, Color32::from_rgb(0x2a, 0x2a, 0x2e)), StrokeKind::Outside);
+    vgrad(p, screen.expand(2.6 * sc), 3.4 * sc, &[(0.0, Color32::from_rgb(0x1e, 0x1e, 0x22)), (0.5, Color32::from_rgb(0x0a, 0x0a, 0x0c)), (1.0, Color32::from_rgb(0x05, 0x05, 0x06))]);
+    p.rect_stroke(screen.expand(2.6 * sc), 3.4 * sc, Stroke::new(1.0_f32, Color32::from_rgb(0x3a, 0x3a, 0x40)), StrokeKind::Inside);
     if on { home_screen(p, screen, sc); } else { p.rect_filled(screen, 0.8 * sc, Color32::from_rgb(0x05, 0x05, 0x06)); }
     match dev {
         Some(d) => {
@@ -741,23 +830,27 @@ fn draw_phone(p: &Painter, r: Rect, dev: Option<&Device>) {
     // hardware keys: Call, Menu, trackpad, Back, End
     let cy = 108.0;
     for (x0, x1) in [(4.0, 22.0), (22.0, 40.0), (60.0, 78.0), (78.0, 96.0)] {
-        p.rect_filled(rect(x0 + 0.4, 100.0, x1 - 0.4, 116.0), 3.0 * sc, part);
+        let (top, bot) = if x0 == 78.0 { (Color32::from_rgb(0x3a, 0x15, 0x18), Color32::from_rgb(0x1c, 0x0b, 0x0c)) } else { (Color32::from_rgb(0x2c, 0x2c, 0x31), Color32::from_rgb(0x12, 0x12, 0x14)) }; // End sits on a red-tinted tile
+        let k = rect(x0 + 0.4, 100.0, x1 - 0.4, 116.0);
+        vgrad(p, k, 3.2 * sc, &[(0.0, top), (1.0, bot)]);
+        vgrad(p, rect(x0 + 1.2, 100.8, x1 - 1.2, 104.4), 2.0 * sc, &[(0.0, Color32::from_white_alpha(34)), (1.0, Color32::from_white_alpha(2))]); // gloss
+        p.rect_stroke(k, 3.2 * sc, Stroke::new(1.0_f32, Color32::from_white_alpha(26)), StrokeKind::Inside);
     }
     let st = |c: Color32, w: f32| Stroke::new(w * sc, c);
-    p.rect_filled(rect(78.4, 100.0, 95.6, 116.0), 3.0 * sc, Color32::from_rgb(0x2a, 0x14, 0x16)); // End sits on a red-tinted tile
     // Call: yellow-green handset line
     let g = Color32::from_rgb(0xc4, 0xdd, 0x2c);
     p.line_segment([at(8.5, cy - 1.0), at(8.5, cy + 0.6)], st(g, 1.1)); p.line_segment([at(8.5, cy + 0.6), at(10.0, cy + 2.0)], st(g, 1.1));
     p.line_segment([at(10.0, cy + 2.0), at(16.0, cy + 2.0)], st(g, 1.1)); p.line_segment([at(16.0, cy + 2.0), at(17.5, cy + 0.6)], st(g, 1.1));
     p.line_segment([at(17.5, cy + 0.6), at(17.5, cy - 1.0)], st(g, 1.1));
     // Menu: dot-matrix mark
-    for (dx, dy) in [(0.0, 0.0), (1.5, 0.0), (3.0, 0.5), (0.0, 1.5), (1.5, 1.5), (3.0, 2.2), (1.5, 3.0)] {
-        p.rect_filled(Rect::from_min_size(at(28.2 + dx, cy - 2.2 + dy), vec2(1.1 * sc, 1.1 * sc)), 0.2 * sc, white);
+    for (gx, gy) in [(0.0, 0.0), (1.0, 0.0), (2.0, 0.35), (0.0, 1.0), (1.0, 1.0), (2.0, 1.35), (1.0, 2.0), (0.0, 2.0), (2.0, 2.35)] {
+        p.rect_filled(Rect::from_min_size(at(27.0 + gx * 1.7, cy - 2.7 + gy * 1.7), vec2(1.25 * sc, 1.25 * sc)), 0.25 * sc, white);
     }
     // trackpad: rounded square with a silver ring
-    let tp = rect(43.5, cy - 6.5, 56.5, cy + 6.5);
-    p.rect_filled(tp, 3.6 * sc, Color32::from_rgb(0x08, 0x08, 0x09));
-    p.rect_stroke(tp, 3.6 * sc, Stroke::new(1.0_f32, trim), StrokeKind::Inside);
+    vgrad(p, rect(43.0, cy - 7.0, 57.0, cy + 7.0), 3.8 * sc, CHROME);
+    vgrad(p, rect(43.9, cy - 6.1, 56.1, cy + 6.1), 3.0 * sc, &[(0.0, Color32::from_rgb(0x2a, 0x2a, 0x30)), (1.0, Color32::from_rgb(0x0a, 0x0a, 0x0c))]);
+    vgrad(p, rect(44.8, cy - 5.2, 55.2, cy + 5.2), 2.4 * sc, &[(0.0, Color32::from_rgb(0x20, 0x20, 0x26)), (0.5, Color32::from_rgb(0x0b, 0x0b, 0x0d)), (1.0, Color32::from_rgb(0x05, 0x05, 0x06))]); // optical lens
+    vgrad(p, rect(46.2, cy - 4.4, 53.8, cy - 1.0), 1.8 * sc, &[(0.0, Color32::from_white_alpha(70)), (1.0, Color32::from_white_alpha(4))]);
     // Back: return arrow
     let a = |x: f32, y: f32| at(69.0 + x, cy + y);
     for (p0, p1) in [((-3.5, -1.0), (2.5, -1.0)), ((2.5, -1.0), (4.0, 0.5)), ((4.0, 0.5), (2.5, 2.2)), ((2.5, 2.2), (-1.5, 2.2)), ((-3.5, -1.0), (-1.8, -2.6)), ((-3.5, -1.0), (-1.8, 0.6))] {
@@ -768,7 +861,7 @@ fn draw_phone(p: &Painter, r: Rect, dev: Option<&Device>) {
     for (p0, p1) in [((-4.5, -0.4), (-4.5, -2.0)), ((-4.5, -2.0), (-3.0, -3.0)), ((-3.0, -3.0), (3.0, -3.0)), ((3.0, -3.0), (4.5, -2.0)), ((4.5, -2.0), (4.5, -0.4))] {
         p.line_segment([at(87.0 + p0.0, cy + p0.1), at(87.0 + p1.0, cy + p1.1)], st(rd, 1.1));
     }
-    p.circle_stroke(at(87.0, cy + 1.8), 1.8 * sc, st(rd, 0.9));
+    p.circle_stroke(at(87.0, cy + 2.0), 1.9 * sc, st(rd, 0.9));
     // keyboard
     let rows: [&[(&str, &str, f32)]; 4] = [
         &[("Q", "#", 1.0), ("W", "1", 1.0), ("E", "2", 1.0), ("R", "3", 1.0), ("T", "(", 1.0), ("Y", ")", 1.0), ("U", "_", 1.0), ("I", "-", 1.0), ("O", "+", 1.0), ("P", "@", 1.0)],
@@ -789,9 +882,13 @@ fn draw_phone(p: &Painter, r: Rect, dev: Option<&Device>) {
             let cx = x + kw / 2.0;
             let y = y0 + curve(cx);
             let k = rect(x, y, x + kw, y + kh);
-            p.rect_filled(k, 2.4 * sc, key);
-            // domed cap: a lighter flat step across the upper half
-            p.rect_filled(Rect::from_min_max(k.min + vec2(0.7 * sc, 0.5 * sc), pos2(k.max.x - 0.7 * sc, k.min.y + 6.4 * sc)), 2.0 * sc, Color32::from_rgb(0x2c, 0x2c, 0x31));
+            p.rect_filled(k.expand(0.5 * sc), 2.8 * sc, Color32::from_black_alpha(170)); // shade in the gaps
+            vgrad(p, k, 2.5 * sc, &[(0.0, Color32::from_rgb(0x20, 0x20, 0x24)), (1.0, Color32::from_rgb(0x06, 0x06, 0x07))]); // body, darker lower edge
+            p.rect_stroke(k, 2.5 * sc, Stroke::new(1.0_f32, Color32::from_white_alpha(34)), StrokeKind::Inside); // rim glint
+            // domed cap with a top highlight
+            let cap = Rect::from_min_max(k.min + vec2(0.7 * sc, 0.55 * sc), pos2(k.max.x - 0.7 * sc, k.min.y + 9.0 * sc));
+            vgrad(p, cap, 2.1 * sc, &[(0.0, Color32::from_rgb(0x45, 0x45, 0x4c)), (0.4, Color32::from_rgb(0x2b, 0x2b, 0x30)), (1.0, Color32::from_rgb(0x18, 0x18, 0x1b))]);
+            vgrad(p, Rect::from_min_max(cap.min + vec2(0.9 * sc, 0.4 * sc), pos2(cap.max.x - 0.9 * sc, cap.min.y + 2.4 * sc)), 1.0 * sc, &[(0.0, Color32::from_white_alpha(70)), (1.0, Color32::from_white_alpha(4))]);
             let seg = |pts: &[(f32, f32)], ox: f32, oy: f32, c: Color32, w: f32| {
                 for pr in pts.windows(2) { p.line_segment([at(ox + pr[0].0, oy + pr[0].1), at(ox + pr[1].0, oy + pr[1].1)], st(c, w)); }
             };
@@ -825,20 +922,65 @@ fn draw_phone(p: &Painter, r: Rect, dev: Option<&Device>) {
     }
 }
 
-/// Generic home screen: dusk wallpaper in flat bands, clock, a dock of six tiles with the first selected.
+/// Generic home screen: dusk sky over dark rocks, status bar, clock and date, a dock of six tiles with the first selected.
 fn home_screen(p: &Painter, s: Rect, sc: f32) {
+    let p = &p.with_clip_rect(s.intersect(p.clip_rect())); // rocks and streak must not spill past the glass
     let h = s.height();
-    let band = |a: f32, b: f32, c: Color32| p.rect_filled(Rect::from_min_max(pos2(s.left(), s.top() + h * a), pos2(s.right(), s.top() + h * b)), 0.0, c);
-    p.rect_filled(s, 0.8 * sc, Color32::from_rgb(0x1e, 0x2c, 0x4e));
-    band(0.46, 0.56, Color32::from_rgb(0x6a, 0x4a, 0x6e));
-    band(0.56, 0.62, Color32::from_rgb(0xd0, 0x6a, 0x32));
-    band(0.62, 0.64, Color32::from_rgb(0xee, 0xae, 0x52));
-    band(0.64, 1.0, Color32::from_rgb(0x1b, 0x17, 0x14));
-    p.text(pos2(s.center().x, s.top() + h * 0.22), Align2::CENTER_CENTER, "12:21", FontId::proportional(8.5 * sc), Color32::WHITE);
+    let at = |fx: f32, fy: f32| pos2(s.left() + s.width() * fx, s.top() + h * fy);
+    let sky = [(0.0, Color32::from_rgb(0x10, 0x1c, 0x3a)), (0.25, Color32::from_rgb(0x1f, 0x2f, 0x5c)), (0.45, Color32::from_rgb(0x4b, 0x44, 0x74)),
+               (0.62, Color32::from_rgb(0xa8, 0x5a, 0x5a)), (0.70, Color32::from_rgb(0xe4, 0x83, 0x3f)), (0.75, Color32::from_rgb(0xf6, 0xbb, 0x62)), (1.0, Color32::from_rgb(0x0d, 0x0b, 0x0a))];
+    vgrad(p, s, 0.9 * sc, &sky);
+    let rock = Color32::from_rgb(0x17, 0x12, 0x0f);
+    for (x, y, half) in [(0.10, 0.70, 0.14), (0.30, 0.65, 0.16), (0.55, 0.68, 0.15), (0.82, 0.69, 0.16), (0.0, 0.80, 0.14), (0.45, 0.75, 0.2), (0.95, 0.76, 0.12)] {
+        p.add(egui::Shape::convex_polygon(vec![at(x - half, 0.82), at(x, y), at(x + half, 0.82)], rock, Stroke::NONE));
+    }
+    p.rect_filled(Rect::from_min_max(at(0.0, 0.80), at(1.0, 1.0)), 0.9 * sc, rock);
+    p.rect_filled(Rect::from_min_max(at(0.0, 0.0), at(1.0, 4.6 / 63.0)), 0.9 * sc, Color32::from_black_alpha(120)); // status bar
+    for k in 0..4 { let x = s.left() + (2.0 + k as f32 * 1.2) * sc; p.rect_filled(Rect::from_min_max(pos2(x, s.top() + (3.4 - (k + 1) as f32 * 0.6) * sc), pos2(x + 0.8 * sc, s.top() + 3.4 * sc)), 0.0, Color32::from_rgb(0xe8, 0xe8, 0xec)); }
+    p.rect_filled(Rect::from_min_size(pos2(s.right() - 8.0 * sc, s.top() + 1.6 * sc), vec2(5.0 * sc, 1.8 * sc)), 0.4 * sc, Color32::from_rgb(0xe8, 0xe8, 0xec));
+    p.add(egui::Shape::convex_polygon(vec![at(0.0, 0.0), at(0.50, 0.0), at(0.22, 0.74), at(0.0, 0.74)], Color32::from_white_alpha(20), Stroke::NONE)); // reflection streak
+    p.text(pos2(s.center().x, s.top() + h * 0.22), Align2::CENTER_CENTER, "12:21", FontId::proportional(9.5 * sc), Color32::WHITE);
+    if sc >= 1.2 { p.text(pos2(s.center().x, s.top() + h * 0.345), Align2::CENTER_CENTER, "Sun 27 Dec", FontId::proportional(3.2 * sc), Color32::from_rgb(0xdc, 0xdc, 0xe4)); }
     for i in 0..6 {
-        let x = s.left() + 4.0 * sc + i as f32 * 13.2 * sc;
-        let t = Rect::from_min_size(pos2(x, s.bottom() - 15.0 * sc), vec2(11.0 * sc, 11.0 * sc));
-        p.rect_filled(t, 2.2 * sc, if i == 0 { Color32::from_rgb(0x3d, 0x7f, 0xd6) } else { Color32::from_rgb(0x2a, 0x30, 0x3c) });
+        let x = s.left() + 3.2 * sc + i as f32 * 13.4 * sc;
+        let t = Rect::from_min_size(pos2(x, s.bottom() - 14.6 * sc), vec2(11.0 * sc, 10.2 * sc));
+        if i == 0 {
+            vgrad(p, t.expand(0.5 * sc), 2.4 * sc, &[(0.0, Color32::from_rgb(0x6a, 0xa5, 0xf0)), (1.0, Color32::from_rgb(0x2f, 0x6f, 0xd0))]);
+            p.rect_stroke(t.expand(0.5 * sc), 2.4 * sc, Stroke::new(1.0_f32, Color32::from_white_alpha(200)), StrokeKind::Inside);
+            p.rect_filled(Rect::from_center_size(t.center(), vec2(5.8 * sc, 4.2 * sc)), 0.5 * sc, Color32::from_white_alpha(235));
+        } else {
+            vgrad(p, t, 2.2 * sc, &[(0.0, Color32::from_rgb(0x39, 0x41, 0x4f)), (1.0, Color32::from_rgb(0x1e, 0x24, 0x2e))]);
+            p.circle_filled(t.center(), 2.2 * sc, Color32::from_rgba_unmultiplied(0xaa, 0xb2, 0xc0, 150));
+        }
+    }
+}
+
+const CHROME: &[(f32, Color32)] = &[
+    (0.0, Color32::from_rgb(0xf6, 0xf6, 0xf9)), (0.02, Color32::from_rgb(0xdc, 0xdd, 0xe3)), (0.10, Color32::from_rgb(0xb4, 0xb5, 0xbd)),
+    (0.40, Color32::from_rgb(0x9a, 0x9b, 0xa3)), (0.66, Color32::from_rgb(0x8a, 0x8b, 0x93)), (0.88, Color32::from_rgb(0xb3, 0xb4, 0xbc)),
+    (0.955, Color32::from_rgb(0x7e, 0x7f, 0x87)), (1.0, Color32::from_rgb(0x2a, 0x2a, 0x2f)),
+];
+
+fn grad_at(stops: &[(f32, Color32)], t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    for w in stops.windows(2) {
+        if t <= w[1].0 {
+            let k = if w[1].0 > w[0].0 { (t - w[0].0) / (w[1].0 - w[0].0) } else { 0.0 };
+            return w[0].1.lerp_to_gamma(w[1].1, k);
+        }
+    }
+    stops.last().map_or(Color32::TRANSPARENT, |s| s.1)
+}
+
+/// A rounded rectangle filled with a top-to-bottom gradient: repainted in thin bands, each clipped to its slice, so the
+/// corners stay exact. egui has no gradient fill with rounding.
+fn vgrad(p: &Painter, r: Rect, rounding: f32, stops: &[(f32, Color32)]) {
+    let n = ((r.height() / 2.0).ceil() as usize).clamp(3, 48);
+    let bounds = p.clip_rect();
+    for i in 0..n {
+        let (t0, t1) = (i as f32 / n as f32, (i + 1) as f32 / n as f32);
+        let slice = Rect::from_min_max(pos2(r.left() - 2.0, r.top() + r.height() * t0), pos2(r.right() + 2.0, r.top() + r.height() * t1 + 0.6));
+        p.with_clip_rect(slice.intersect(bounds)).rect_filled(r, rounding, grad_at(stops, (t0 + t1) / 2.0));
     }
 }
 

@@ -1,7 +1,7 @@
 //! One thread runs every job, one at a time. The UI never touches USB: it queues `Job`s and reads `Ev`s.
 //! See ARCHITECTURE.md for the layers.
 
-pub use crate::driver::{backups_dir, barry_dir};
+pub use crate::driver::{backups_dir, themes_dir};
 pub use crate::events::{Ev, Job, Kind, CANCEL};
 
 use crate::driver::BarryCli;

@@ -7,6 +7,7 @@ use crate::events::Sink;
 use crate::parse::{self, Device, Handheld};
 use crate::runner::{Out, Runner, Show};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 
 /// Every method is one self-contained phone (or host) operation. `false`/`None` means it failed or found nothing;
@@ -37,13 +38,40 @@ pub trait Driver {
     fn backup_to(&self, dest: &Path) -> bool;
     fn verify_archive(&self, path: &Path) -> bool;
     fn reset_usb(&self) -> bool;
+    /// What is missing or broken on this Mac, in words a user can act on. Empty when everything needed is there.
+    fn preflight(&self) -> Vec<String>;
 }
 
-pub fn barry_dir() -> PathBuf {
-    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
-    PathBuf::from(home).join("barry")
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default())
 }
-pub fn backups_dir() -> PathBuf { barry_dir().join("backups") }
+
+/// Where the Barry tools are: inside the app (`Barry.app/Contents/Resources/barry`) when it was built with them,
+/// otherwise a Barry build in `~/barry`.
+pub fn tools_dir() -> PathBuf {
+    let bundled = std::env::current_exe().ok()
+        .and_then(|exe| exe.parent()?.parent().map(|contents| contents.join("Resources/barry")))
+        .filter(|p| p.join("bin/bidentify").exists());
+    bundled.unwrap_or_else(|| home().join("barry"))
+}
+
+/// Where backups and theme backups go: `~/barry` if it already holds backups (the developer setup), else `~/Documents/Barry`.
+pub fn data_dir() -> PathBuf {
+    let legacy = home().join("barry");
+    if legacy.join("backups").is_dir() { legacy } else { home().join("Documents/Barry") }
+}
+pub fn backups_dir() -> PathBuf { data_dir().join("backups") }
+pub fn themes_dir() -> PathBuf { data_dir().join("themes") }
+
+/// A Python 3 for bbtheme (stdlib only). `/usr/bin/python3` on a Mac without the Command Line Tools is a stub that
+/// opens an install dialog, so it only counts when `xcode-select -p` succeeds.
+fn find_python() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") { return Some("python3".into()); }
+    ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"].iter().map(PathBuf::from).find(|p| p.exists()).or_else(|| {
+        let tools = Command::new("/usr/bin/xcode-select").arg("-p").output().is_ok_and(|o| o.status.success());
+        (tools && Path::new("/usr/bin/python3").exists()).then(|| "/usr/bin/python3".into())
+    })
+}
 
 /// The Barry command-line tools built in `~/barry`. Absolute paths and an explicit cwd everywhere: a Finder-launched
 /// app has a minimal environment.
@@ -51,8 +79,8 @@ pub struct BarryCli { run: Runner, root: PathBuf, python: PathBuf }
 
 impl BarryCli {
     pub fn new(sink: Arc<dyn Sink>) -> Self {
-        let python = if cfg!(target_os = "macos") { "/opt/homebrew/bin/python3" } else { "python3" };
-        Self { run: Runner::new(sink), root: barry_dir(), python: python.into() }
+        let env = vec![("BARRY_THEMES_DIR".to_string(), themes_dir().to_string_lossy().into_owned())];
+        Self { run: Runner::new(sink).with_env(env), root: tools_dir(), python: find_python().unwrap_or_default() }
     }
 
     fn tool(&self, name: &str, args: &[&str], cwd: &Path, secs: u64, show: Show) -> Option<Out> {
@@ -88,10 +116,10 @@ impl Driver for BarryCli {
             .and_then(|o| parse::parse_handheld(&o.stdout))
     }
     fn device_info(&self) -> Option<String> {
-        self.jl(&["deviceinfo"], &self.root, 30).map(|o| format!("{}{}", o.stdout, o.stderr))
+        self.jl(&["deviceinfo"], &self.root, 30).filter(Out::ok).map(|o| format!("{}{}", o.stdout, o.stderr))
     }
     fn modules(&self) -> Option<Vec<(String, String)>> {
-        self.jl(&["dir"], &self.root, 60).map(|o| parse::module_versions(&o.stdout))
+        self.jl(&["dir"], &self.root, 60).filter(Out::ok).map(|o| parse::module_versions(&o.stdout))
     }
     fn install(&self, paths: &[PathBuf]) -> bool {
         let p: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
@@ -123,6 +151,19 @@ impl Driver for BarryCli {
     fn verify_archive(&self, path: &Path) -> bool {
         let a = vec!["-t".to_string(), path.to_string_lossy().into_owned()];
         self.run.run(Path::new("/usr/bin/gzip"), &a, &self.root, 120, Show::Full).is_some_and(|o| o.ok())
+    }
+    fn preflight(&self) -> Vec<String> {
+        let mut problems = vec![];
+        let missing: Vec<&str> = [("bin", "bidentify"), ("bin", "bjavaloader"), ("bin", "btool"), ("bin", "bio"), ("sbin", "breset")]
+            .iter().filter(|(d, n)| !self.root.join(d).join(n).exists()).map(|(_, n)| *n).collect();
+        if !missing.is_empty() {
+            problems.push(format!("The Barry tools ({}) were not found in {}. Download the latest Barry.app from the project's Releases page.",
+                                  missing.join(", "), self.root.display()));
+        }
+        if self.python.as_os_str().is_empty() || !self.root.join("bbtheme/bbtheme.py").exists() {
+            problems.push("Installing apps and backing up themes needs Python 3. Open Terminal, run xcode-select --install, then reopen Barry.".into());
+        }
+        problems
     }
     fn reset_usb(&self) -> bool {
         self.run.run(&self.root.join("sbin/breset"), &[], &self.root, 60, Show::Full).is_some_and(|o| o.ok())

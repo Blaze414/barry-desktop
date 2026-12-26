@@ -52,6 +52,8 @@ pub enum Ev {
     Log(Kind, String),
     Identify(Option<Device>),
     Probe(Option<Device>),
+    /// Things that will stop features working, in plain words. Empty when all is well.
+    Setup(Vec<String>),
     Model(Option<Handheld>),
     Info(String),
     Modules(Vec<(String, String)>),

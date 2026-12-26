@@ -25,17 +25,19 @@ pub enum Show {
     Silent,
 }
 
-pub struct Runner { sink: Arc<dyn Sink> }
+pub struct Runner { sink: Arc<dyn Sink>, env: Vec<(String, String)> }
 
 impl Runner {
-    pub fn new(sink: Arc<dyn Sink>) -> Self { Self { sink } }
+    pub fn new(sink: Arc<dyn Sink>) -> Self { Self { sink, env: vec![] } }
+    /// Extra environment for every command (a Finder-launched app starts with almost none).
+    pub fn with_env(mut self, env: Vec<(String, String)>) -> Self { self.env = env; self }
 
     /// None when cancelled before start or the program could not start.
     pub fn run(&self, prog: &Path, args: &[String], cwd: &Path, secs: u64, show: Show) -> Option<Out> {
         if cancelled() { return None; }
         if show != Show::Silent { note(&*self.sink, Kind::Cmd, format!("$ {} {}", prog.display(), args.join(" "))); }
         let mut cmd = Command::new(prog);
-        cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.args(args).envs(self.env.iter().map(|(k, v)| (k, v))).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0); // own group, so one kill reaches every child
         let mut child = match cmd.spawn() {
