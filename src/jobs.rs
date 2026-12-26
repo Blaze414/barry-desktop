@@ -55,11 +55,25 @@ pub fn run_job(d: &dyn Driver, sink: &dyn Sink, dirs: &Dirs, job: Job) {
             else { note(sink, Kind::Err, format!("refusing a module name that is not a plain identifier: {module:?}")); }
         }
         Job::ThemeCurrent => {
-            if let Some(t) = d.theme_current() { sink.send(Ev::Theme(t)); }
+            // Refresh ends with bjavaloader, after which btool can fail with "requested mode not supported":
+            // one USB reset and a second try (read-only, so safe to repeat).
+            let t = d.theme_current().or_else(|| {
+                if cancelled() { return None; }
+                note(sink, Kind::Note, "the phone did not answer: resetting USB and trying once more");
+                d.reset_usb(); d.settle(4); d.theme_current()
+            });
+            if let Some(t) = t { sink.send(Ev::Theme(t)); }
         }
         Job::ThemeBackup(m) => match m.as_deref() {
             Some(n) if !safe_module_name(n) => note(sink, Kind::Err, format!("refusing a module name that is not a plain identifier: {n:?}")),
-            n => { d.theme_backup(n); }
+            n => {
+                // a backup without a name asks btool for the active theme first, so it needs the same retry
+                if n.is_none() && d.theme_current().is_none() && !cancelled() {
+                    note(sink, Kind::Note, "the phone did not answer: resetting USB and trying once more");
+                    d.reset_usb(); d.settle(4);
+                }
+                d.theme_backup(n);
+            }
         },
         Job::ThemeRestore(dir) => { d.theme_restore(&dir); }
         Job::Screenshot => {
