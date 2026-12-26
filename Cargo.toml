@@ -6,5 +6,7 @@ license = "MIT"
 
 [dependencies]
 eframe = "0.31"
+# same version eframe uses; needed only to switch off the default macOS menu, whose Quit exits without asking the app
+winit = "0.30"
 image = { version = "0.25.10", features = ["bmp", "png"] }
 rfd = "0.18.0"

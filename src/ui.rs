@@ -215,6 +215,9 @@ impl eframe::App for App {
             self.log.push((Kind::Note, "A command is still running. Wait for it to finish before quitting".into()));
             self.log_open = true;
         }
+        if ctx.input(|i| i.modifiers.command && (i.key_pressed(egui::Key::Q) || i.key_pressed(egui::Key::W))) {
+            ctx.send_viewport_cmd(ViewportCommand::Close); // goes through the guard above
+        }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) { self.start(Job::Refresh); }
         // Notice a phone being plugged in or pulled out without being asked: a quiet identify every 20 s while idle.
         const POLL: std::time::Duration = std::time::Duration::from_secs(20);
