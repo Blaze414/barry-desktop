@@ -53,6 +53,10 @@ def cods_from_jad(jad):
 
 
 def cods_from_alx(alx):
+    # a theme from the internet is untrusted: an entity-expansion bomb needs a DOCTYPE, and no ALX has one
+    head = Path(alx).read_bytes()[:65536].lower()
+    if b"<!doctype" in head or b"<!entity" in head:
+        raise Fail(f"{Path(alx).name}: refusing an ALX file with a DOCTYPE or entity declaration")
     filesets = list(ET.parse(alx).getroot().iter("fileset"))
     # shortcut: ALX files with per-device filesets aren't resolved; pass that device's folder or .cod files instead
     if len(filesets) != 1:
@@ -130,6 +134,8 @@ def backup_alx(module, version):
 
 def backup(module=None, dest=None):
     module = module or current()
+    if not re.fullmatch(r"[A-Za-z0-9_$][A-Za-z0-9_$.-]{0,127}", module):  # names come from the phone: never a path or an option
+        raise Fail(f"refusing module name {module!r}")
     if module.startswith("net_rim"):
         raise Fail(f"{module} is built into the OS; only add-on themes can be saved and reinstalled")
     dest = Path(dest) if dest else BACKUPS / module

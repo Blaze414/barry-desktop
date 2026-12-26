@@ -8,6 +8,13 @@ use std::path::PathBuf;
 /// Where files go. Injected so tests never touch the real backups folder.
 pub struct Dirs { pub backups: PathBuf, pub tmp: PathBuf }
 
+/// Module names come from the phone (untrusted) and become file and folder names and tool arguments.
+pub fn safe_module_name(n: &str) -> bool {
+    let mut c = n.chars();
+    n.len() <= 128 && c.next().is_some_and(|f| f.is_alphanumeric() || f == '_' || f == '$')
+        && c.all(|x| x.is_alphanumeric() || matches!(x, '_' | '$' | '.' | '-'))
+}
+
 pub fn run_job(d: &dyn Driver, sink: &dyn Sink, dirs: &Dirs, job: Job) {
     match job {
         Job::Refresh => {
@@ -43,11 +50,17 @@ pub fn run_job(d: &dyn Driver, sink: &dyn Sink, dirs: &Dirs, job: Job) {
             }
         }
         Job::Install(paths) => { d.install(&paths); }
-        Job::SaveModule { module, dest } => { d.save_module(&module, &dest); }
+        Job::SaveModule { module, dest } => {
+            if safe_module_name(&module) { d.save_module(&module, &dest); }
+            else { note(sink, Kind::Err, format!("refusing a module name that is not a plain identifier: {module:?}")); }
+        }
         Job::ThemeCurrent => {
             if let Some(t) = d.theme_current() { sink.send(Ev::Theme(t)); }
         }
-        Job::ThemeBackup(m) => { d.theme_backup(m.as_deref()); }
+        Job::ThemeBackup(m) => match m.as_deref() {
+            Some(n) if !safe_module_name(n) => note(sink, Kind::Err, format!("refusing a module name that is not a plain identifier: {n:?}")),
+            n => { d.theme_backup(n); }
+        },
         Job::ThemeRestore(dir) => { d.theme_restore(&dir); }
         Job::Screenshot => {
             let path = dirs.tmp.join(format!("barry-desktop-{}.bmp", d.stamp("%Y%m%d-%H%M%S")));
@@ -55,12 +68,30 @@ pub fn run_job(d: &dyn Driver, sink: &dyn Sink, dirs: &Dirs, job: Job) {
         }
         Job::FullBackup(pin) => {
             let _ = std::fs::create_dir_all(&dirs.backups);
-            let stamp = d.stamp("%Y%m%d-%H%M");
-            let file = dirs.backups.join(format!("bb-{pin}-{stamp}.tar.gz"));
-            let part = dirs.backups.join(format!("bb-{pin}-{stamp}.tar.gz.partial"));
+            #[cfg(unix)] // a backup is the whole phone: keep the folder private to this user
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dirs.backups, std::fs::Permissions::from_mode(0o700));
+            }
+            if pin.is_empty() || !pin.chars().all(|c| c.is_ascii_hexdigit()) {
+                return note(sink, Kind::Err, "refusing to name a backup after an unexpected PIN");
+            }
+            let stamp = d.stamp("%Y%m%d-%H%M%S");
+            // never overwrite an earlier backup, even one made in the same second
+            let mut n = 0;
+            let (file, part) = loop {
+                let tag = if n == 0 { String::new() } else { format!("-{n}") };
+                let f = dirs.backups.join(format!("bb-{pin}-{stamp}{tag}.tar.gz"));
+                if !f.exists() { break (f, dirs.backups.join(format!("bb-{pin}-{stamp}{tag}.tar.gz.partial"))); }
+                n += 1;
+            };
             // Written as .partial; it only becomes a listed backup after the archive verifies.
-            if d.backup_to(&part) && d.verify_archive(&part) && std::fs::rename(&part, &file).is_ok() {
-                note(sink, Kind::Note, format!("verified: {}", file.display()));
+            if d.backup_to(&part) && d.verify_archive(&part) {
+                match std::fs::rename(&part, &file) {
+                    Ok(_) => note(sink, Kind::Note, format!("verified: {}", file.display())),
+                    // the data is good: keep it rather than delete the only copy
+                    Err(e) => note(sink, Kind::Err, format!("backup verified but could not be renamed ({e}); kept as {}", part.display())),
+                }
             } else {
                 let _ = std::fs::remove_file(&part);
                 note(sink, Kind::Err, "backup failed or did not verify with gzip -t: no backup was kept");
@@ -225,5 +256,11 @@ mod tests {
         let (f, s) = (Fake::default(), Rec::default());
         run_job(&f, &s, &dirs("shot"), Job::Screenshot);
         assert_eq!(s.seen(), ["shot"]);
+    }
+
+    #[test]
+    fn module_names_from_the_phone_cannot_escape_or_become_options() {
+        for ok in ["com_plazmic_theme_Solaris", "net_rim_theme_BlackBerry6_480x360_b", "app.v2-beta", "$x"] { assert!(safe_module_name(ok), "{ok}"); }
+        for bad in ["", "../x", "/etc/passwd", "-A", "a/b", ".hidden", "a b", "a\nb"] { assert!(!safe_module_name(bad), "{bad:?}"); }
     }
 }

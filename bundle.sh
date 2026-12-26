@@ -33,5 +33,5 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+codesign --force --sign - "$APP" >/dev/null || { echo "codesign failed" >&2; exit 1; }
 echo "built $(pwd)/$APP"

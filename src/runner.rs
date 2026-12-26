@@ -6,8 +6,12 @@ use crate::events::{cancelled, note, Ev, Kind, Sink};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+
+/// Process group of the command running now (0 = none), so quitting the app can take it down too.
+static ACTIVE_PGID: AtomicI32 = AtomicI32::new(0);
 
 pub struct Out { pub code: Option<i32>, pub stdout: String, pub stderr: String }
 
@@ -28,7 +32,10 @@ pub enum Show {
 pub struct Runner { sink: Arc<dyn Sink>, env: Vec<(String, String)> }
 
 impl Runner {
-    pub fn new(sink: Arc<dyn Sink>) -> Self { Self { sink, env: vec![] } }
+    pub fn new(sink: Arc<dyn Sink>) -> Self {
+        register_exit_guard();
+        Self { sink, env: vec![] }
+    }
     /// Extra environment for every command (a Finder-launched app starts with almost none).
     pub fn with_env(mut self, env: Vec<(String, String)>) -> Self { self.env = env; self }
 
@@ -49,6 +56,7 @@ impl Runner {
         };
         if show == Show::NoOutput { note(&*self.sink, Kind::Note, "output not shown here: it contains device identifiers"); }
         let quiet = show != Show::Full;
+        ACTIVE_PGID.store(child.id() as i32, Ordering::SeqCst);
         let h1 = self.pipe(child.stdout.take().unwrap(), Kind::Out, quiet);
         let h2 = self.pipe(child.stderr.take().unwrap(), Kind::Err, quiet);
         let deadline = Instant::now() + Duration::from_secs(secs);
@@ -69,27 +77,53 @@ impl Runner {
                 Err(_) => break None,
             }
         };
-        let stdout = h1.join().unwrap_or_default();
-        let stderr = h2.join().unwrap_or_default();
+        ACTIVE_PGID.store(0, Ordering::SeqCst);
+        // bounded: a descendant that outlives the tool and keeps the pipe open must not hang the worker
+        let stdout = h1.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+        let stderr = h2.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
         if let Some(c) = code.filter(|c| *c != 0) { note(&*self.sink, Kind::Note, format!("exit code {c}")); }
         Some(Out { code, stdout, stderr })
     }
 
-    fn pipe(&self, r: impl Read + Send + 'static, kind: Kind, quiet: bool) -> std::thread::JoinHandle<String> {
+    /// Reads one pipe on its own thread and sends the text back when it closes. Lines are cut at 64 KiB and the kept copy
+    /// stops at 16 MiB (the rest is still read, so the tool never blocks), so a runaway tool cannot exhaust memory.
+    fn pipe(&self, r: impl Read + Send + 'static, kind: Kind, quiet: bool) -> mpsc::Receiver<String> {
+        const LINE: u64 = 64 << 10;
+        const KEEP: usize = 16 << 20;
+        let (done, rx) = mpsc::channel();
         let sink = self.sink.clone();
         std::thread::spawn(move || {
             let (mut all, mut buf, mut rd) = (String::new(), Vec::new(), BufReader::new(r));
-            while rd.read_until(b'\n', &mut buf).map(|n| n > 0).unwrap_or(false) {
-                let line = String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']).to_string();
-                all.push_str(&line);
-                all.push('\n');
-                if !quiet { sink.send(Ev::Log(kind, line)); }
+            loop {
                 buf.clear();
+                if !matches!(Read::take(&mut rd, LINE).read_until(b'\n', &mut buf), Ok(n) if n > 0) { break; }
+                let line = String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']).to_string();
+                if all.len() < KEEP { all.push_str(&line); all.push('\n'); }
+                if !quiet { sink.send(Ev::Log(kind, line)); }
             }
-            all
-        })
+            let _ = done.send(all);
+        });
+        rx
     }
 }
+
+/// Quitting the app (Cmd+Q and Dock Quit end in `exit()`, which the window's close guard never sees) must not leave a tool
+/// holding the phone's USB interface, so the running command's group is killed at exit.
+#[cfg(unix)]
+fn register_exit_guard() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    unsafe extern "C" {
+        fn atexit(cb: extern "C" fn()) -> i32;
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    extern "C" fn on_exit() {
+        let pg = ACTIVE_PGID.load(Ordering::SeqCst);
+        if pg > 0 { unsafe { kill(-pg, 9); } }
+    }
+    ONCE.call_once(|| { unsafe { atexit(on_exit); } });
+}
+#[cfg(not(unix))]
+fn register_exit_guard() {}
 
 #[cfg(unix)]
 fn kill_tree(child: &mut Child) {

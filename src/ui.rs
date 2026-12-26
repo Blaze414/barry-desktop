@@ -121,6 +121,7 @@ impl App {
 
     fn start(&mut self, job: Job) {
         if self.busy.is_some() { return; }
+        worker::CANCEL.store(false, std::sync::atomic::Ordering::Relaxed); // a fresh job never inherits an old Cancel
         if matches!(job, Job::Probe) { self.probes += 1; let _ = self.tx.send(job); return; }
         if matches!(job, Job::Refresh) { self.theme = None; }
         self.busy = Some(job.label());
@@ -194,6 +195,7 @@ impl App {
                     self.checked = true; // a cancelled first check must not leave the page on "Checking"
                     if self.busy == Some(Job::ThemeBackup(None).label()) { self.sizes.clear(); } // a re-backup replaces the files
                     self.busy = None;
+                    worker::CANCEL.store(false, std::sync::atomic::Ordering::Relaxed);
                     self.last_poll = std::time::Instant::now();
                     self.scan_backups();
                     if std::mem::take(&mut self.recheck) { self.start(Job::Refresh); }

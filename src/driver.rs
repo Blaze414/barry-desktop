@@ -128,7 +128,16 @@ impl Driver for BarryCli {
         self.bbtheme(&a, 600).is_some_and(|o| o.ok())
     }
     fn save_module(&self, module: &str, dest: &Path) -> bool {
-        self.jl(&["save", module], dest, 300).is_some_and(|o| o.ok())
+        let scratch = dest.join(format!(".saving-{}", std::process::id()));
+        if std::fs::create_dir_all(&scratch).is_err() { return false; }
+        let mut ok = self.jl(&["save", module], &scratch, 300).is_some_and(|o| o.ok());
+        if ok {
+            for e in std::fs::read_dir(&scratch).into_iter().flatten().flatten() {
+                ok &= std::fs::rename(e.path(), dest.join(e.file_name())).is_ok();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+        ok
     }
     fn theme_current(&self) -> Option<String> {
         self.bbtheme(&["current"], 60).filter(Out::ok).map(|o| o.stdout.trim().to_string())
