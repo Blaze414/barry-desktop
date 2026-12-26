@@ -77,3 +77,7 @@ process runner. A native Rust driver would be a second implementation of that tr
 Tried on a real Bold 9780 from this app: finding the phone, model and OS, module list, screenshot. The remaining
 operations use commands that were verified by hand but have not yet been run through the app on a phone: install,
 save module, theme backup, full backup. Theme restore has not been tried at all.
+
+## License
+
+[MIT](LICENSE). Barry itself is a separate project under its own license.
